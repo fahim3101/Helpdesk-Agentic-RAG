@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 from typing import Literal
 from ddgs import DDGS
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -65,8 +66,8 @@ def _text(content) -> str:
         return "".join(parts)
     return str(content)
 
-def route_question(state: AgentState):
-    router = llm().with_structured_output(RouteDecision)
+def route_question(llm_provider, state: AgentState):
+    router = llm_provider().with_structured_output(RouteDecision)
     decision = router.invoke(f"""
 You route messages for an enterprise IT support assistant.
 Use kb for questions about company IT policies, VPN, password reset, MFA, laptop setup,
@@ -84,8 +85,8 @@ def retrieve_kb(state: AgentState):
     docs = get_retriever().invoke(state["current_query"])
     return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
 
-def grade_kb(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade)
+def grade_kb(llm_provider, state: AgentState):
+    grader = llm_provider().with_structured_output(EvidenceGrade)
     context = "\n\n".join(f"Source: {d.metadata.get('source','unknown')}\n{d.page_content}" for d in state["kb_docs"])
     grade = grader.invoke(f"""
 You grade evidence for an enterprise IT support assistant.
@@ -124,8 +125,8 @@ def search_web(state: AgentState):
         "trace": add_trace(state, trace_msg),
     }
 
-def grade_web(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade)
+def grade_web(llm_provider, state: AgentState):
+    grader = llm_provider().with_structured_output(EvidenceGrade)
     grade = grader.invoke(f"""
 Question: {state['question']}
 Web evidence:\n{state['web_results']}
@@ -141,8 +142,8 @@ def after_web(state: AgentState) -> Literal["generate_from_web", "rewrite_query"
         return "rewrite_query"
     return "insufficient"
 
-def rewrite_query(state: AgentState):
-    raw = llm().invoke(f"""
+def rewrite_query(llm_provider, state: AgentState):
+    raw = llm_provider().invoke(f"""
 Rewrite this IT support question for better private knowledge retrieval and vendor web search.
 Preserve intent, add useful technical keywords, do not answer, return only the query.
 Question: {state['question']}
@@ -154,9 +155,9 @@ Question: {state['question']}
         "trace": add_trace(state, f"Query rewrite → {rewritten}"),
     }
 
-def generate_from_kb(state: AgentState):
+def generate_from_kb(llm_provider, state: AgentState):
     context = "\n\n".join(f"[Source: {d.metadata.get('source','unknown')}]\n{d.page_content}" for d in state["kb_docs"])
-    answer = llm().invoke(f"""
+    answer = llm_provider().invoke(f"""
 You are an enterprise IT support copilot. Answer ONLY from the private company KB below.
 Be concise, actionable, and safe. If steps are present, present them clearly.
 Do not invent policy details. Mention that the answer is based on the company's private knowledge base.
@@ -182,8 +183,8 @@ Question: {state['question']}\n\nPrivate KB:\n{context}
             citations.append({"title": src.split("/")[-1], "url": "", "type": "private_kb"})
     return {"answer": answer, "source_used": "private_kb", "citations": citations, "trace": add_trace(state, "Answer generation → PRIVATE KB")}
 
-def generate_from_web(state: AgentState):
-    answer = llm().invoke(f"""
+def generate_from_web(llm_provider, state: AgentState):
+    answer = llm_provider().invoke(f"""
 You are an enterprise IT support copilot. The private company KB was insufficient.
 Answer ONLY from the web evidence below. Clearly say this is external web information and may need IT validation before changing company-managed systems.
 Question: {state['question']}\n\nWeb evidence:\n{state['web_results']}
@@ -199,8 +200,8 @@ Question: {state['question']}\n\nWeb evidence:\n{state['web_results']}
         }
     return {"answer": answer, "source_used": "web_search", "trace": add_trace(state, "Answer generation → WEB SEARCH")}
 
-def direct_answer(state: AgentState):
-    raw = llm().invoke(f"Respond briefly and naturally to: {state['question']}").content
+def direct_answer(llm_provider, state: AgentState):
+    raw = llm_provider().invoke(f"Respond briefly and naturally to: {state['question']}").content
     answer = _text(raw)
     ok, msg = validate_output(answer)
     if not ok:
@@ -219,7 +220,27 @@ def insufficient(state: AgentState):
         "trace": add_trace(state, "Stopped → insufficient reliable evidence"),
     }
 
-def build_graph():
+# Nodes that call the LLM. They receive the provider as their first argument
+# so a graph can be bound to Gemini or Groq at build time.
+LLM_NODES = frozenset({
+    "route_question",
+    "grade_kb",
+    "grade_web",
+    "rewrite_query",
+    "generate_from_kb",
+    "generate_from_web",
+    "direct_answer",
+})
+
+
+def build_graph(llm_provider):
+    """Compile the workflow bound to a specific LLM provider.
+
+    The provider is bound at build time instead of being swapped at call
+    time, so the Gemini graph and the Groq fallback graph can run
+    concurrently in FastAPI's threadpool without one request restoring a
+    module global underneath another request that is still running.
+    """
     graph = StateGraph(AgentState)
     for name, fn in {
         "route_question": route_question,
@@ -233,7 +254,7 @@ def build_graph():
         "direct_answer": direct_answer,
         "insufficient": insufficient,
     }.items():
-        graph.add_node(name, fn)
+        graph.add_node(name, partial(fn, llm_provider) if name in LLM_NODES else fn)
 
     graph.add_edge(START, "route_question")
     graph.add_conditional_edges("route_question", route_after_router, {
@@ -254,7 +275,20 @@ def build_graph():
     graph.add_edge("insufficient", END)
     return graph.compile()
 
-agent_graph = build_graph()
+# Two independently compiled graphs: one bound to Gemini, one bound to the
+# Groq fallback. Neither mutates shared module state, so concurrent requests
+# cannot swap the provider out from under each other.
+agent_graph = build_graph(llm)
+_groq_graph = None
+
+
+def get_groq_graph():
+    """Lazily compile the Groq-bound graph (needs GROQ_API_KEY at call time)."""
+    global _groq_graph
+    if _groq_graph is None:
+        _groq_graph = build_graph(groq_llm)
+    return _groq_graph
+
 
 def _is_quota_error(exc: Exception) -> bool:
     msg = f"{type(exc).__name__}: {exc}".lower()
@@ -295,17 +329,10 @@ def ask(question: str):
             if not _is_quota_error(exc):
                 raise
             logger.warning("Gemini quota hit, rotating key: %s", exc)
-    # Sab Gemini key sesh -> free Groq fallback (same graph, LLM swap)
+    # Sab Gemini key sesh -> free Groq fallback (separate graph, no globals touched)
     if groq_key():
         try:
-            import app.rag.workflow as _wf
-
-            _orig = _wf.llm
-            _wf.llm = groq_llm
-            try:
-                return agent_graph.invoke(initial)
-            finally:
-                _wf.llm = _orig
+            return get_groq_graph().invoke(initial)
         except Exception as exc:
             last_exc = exc
     raise last_exc
