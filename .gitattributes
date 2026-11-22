@@ -1,0 +1,21 @@
+# =============================================================================
+# GitHub language statistics
+# =============================================================================
+# The hand-written source for this project is Python (FastAPI + LangGraph).
+# Two committed artifacts are much larger than the Python code and were pushing
+# the language bar on GitHub towards HTML / Jupyter Notebook, so they are
+# flagged as generated/vendored and excluded from the statistics.
+
+# `graphify` tool output: a single-file HTML viewer carrying ~140 KB of embedded
+# graph JSON. It is committed on purpose as a shareable artifact, but it is not
+# source code and must not decide the repo's primary language.
+graphify-out/* linguist-generated linguist-vendored
+
+# Standalone demo notebook (plus its own requirements file). The application
+# does not import anything from here.
+Agentic-RAG-demo/* linguist-vendored
+
+# templates/index.html is genuine project source, so it stays counted as HTML.
+# Python still wins the bar by a wide margin (~57 KB vs ~9 KB). Uncomment the
+# line below only if you want the bar to show nothing but Python.
+# templates/*.html linguist-vendored
