@@ -235,3 +235,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# local audit artifact
+fahim3101-github-audit.pdf
